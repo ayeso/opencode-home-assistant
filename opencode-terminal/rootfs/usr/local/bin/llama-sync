@@ -1,0 +1,472 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# llm-sync (aliased as `strata-sync` and `llama-sync`)
+# Configurable multi-backend discovery & OpenCode configuration generator for:
+#   - Strata (`strata serve --host 0.0.0.0 --port 8080`, e.g. Qwen3.8-Flash-Next)
+#   - llama.cpp (`llama-server --host 0.0.0.0 --port 8080 --jinja`)
+#   - Auto-detection (probes `/props` to detect llama.cpp `n_ctx` vs Strata, and
+#     auto-enables `reasoning: true` on thinking models like Qwen3 / R1 / QwQ)
+#   - Dual mode (`both` / `secondary_llm_base_url`) registering BOTH Strata and
+#     llama.cpp simultaneously in OpenCode's `/models` menu!
+# ==============================================================================
+set -e
+
+if [ -f /etc/profile.d/opencode-ha.sh ]; then
+    # shellcheck disable=SC1091
+    source /etc/profile.d/opencode-ha.sh 2>/dev/null || true
+fi
+
+TEST_ONLY="0"
+CLI_BACKEND=""
+ARG_BASE_URL=""
+ARG_MODEL=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --test|--check|test|check)
+            TEST_ONLY="1"
+            shift
+            ;;
+        strata|llamacpp|llama.cpp|auto|both)
+            CLI_BACKEND="$1"
+            shift
+            ;;
+        *)
+            if [ -z "${ARG_BASE_URL}" ]; then
+                ARG_BASE_URL="$1"
+            elif [ -z "${ARG_MODEL}" ]; then
+                ARG_MODEL="$1"
+            fi
+            shift
+            ;;
+    esac
+done
+
+BACKEND_MODE="${CLI_BACKEND:-${OPENCODE_LLM_BACKEND:-auto}}"
+[ "${BACKEND_MODE}" = "llama.cpp" ] && BACKEND_MODE="llamacpp"
+
+RAW_BASE_URL="${ARG_BASE_URL:-${OPENCODE_LLM_BASE_URL:-http://127.0.0.1:8080/v1}}"
+MODEL_OVERRIDE="${ARG_MODEL:-${OPENCODE_LLM_MODEL:-}}"
+CTX_WINDOW="${OPENCODE_LLM_CONTEXT_WINDOW:-131072}"
+MAX_OUTPUT="${OPENCODE_LLM_MAX_OUTPUT:-8192}"
+REASONING_MODE="${OPENCODE_LLM_REASONING:-auto}"
+VISION_ENABLED="${OPENCODE_LLM_VISION:-true}"
+PERM_MODE="${OPENCODE_PERMISSION_MODE:-auto}"
+SECONDARY_RAW_URL="${OPENCODE_SECONDARY_LLM_BASE_URL:-}"
+CONFIG_PATH="${OPENCODE_CONFIG_PATH:-/root/.config/opencode/opencode.json}"
+API_KEY_FILE="${OPENCODE_API_KEY_FILE:-/root/.config/opencode/.llm_api_key}"
+SEC_API_KEY_FILE="${OPENCODE_SECONDARY_API_KEY_FILE:-/root/.config/opencode/.secondary_llm_api_key}"
+
+API_KEY="local"
+if [ -n "${OPENCODE_LLM_API_KEY:-}" ]; then
+    API_KEY="${OPENCODE_LLM_API_KEY}"
+elif [ -s "${API_KEY_FILE}" ]; then
+    API_KEY=$(tr -d '\r\n' < "${API_KEY_FILE}")
+fi
+[ -z "${API_KEY}" ] && API_KEY="local"
+
+SEC_API_KEY="local"
+if [ -n "${OPENCODE_SECONDARY_LLM_API_KEY:-}" ]; then
+    SEC_API_KEY="${OPENCODE_SECONDARY_LLM_API_KEY}"
+elif [ -s "${SEC_API_KEY_FILE}" ]; then
+    SEC_API_KEY=$(tr -d '\r\n' < "${SEC_API_KEY_FILE}")
+fi
+[ -z "${SEC_API_KEY}" ] && SEC_API_KEY="local"
+
+mkdir -p "$(dirname "${CONFIG_PATH}")"
+
+python3 - \
+    "${BACKEND_MODE}" \
+    "${RAW_BASE_URL}" \
+    "${MODEL_OVERRIDE}" \
+    "${CTX_WINDOW}" \
+    "${MAX_OUTPUT}" \
+    "${PERM_MODE}" \
+    "${CONFIG_PATH}" \
+    "${API_KEY}" \
+    "${TEST_ONLY}" \
+    "${REASONING_MODE}" \
+    "${SECONDARY_RAW_URL}" \
+    "${SEC_API_KEY}" \
+    "${VISION_ENABLED}" <<'PYEOF'
+import json
+import os
+import pathlib
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+backend_mode = (sys.argv[1].strip().lower() or "auto")
+raw_base_url = sys.argv[2].strip()
+model_override = sys.argv[3].strip()
+try:
+    configured_ctx = max(4096, int(sys.argv[4]))
+except ValueError:
+    configured_ctx = 131072
+try:
+    configured_max_out = max(512, int(sys.argv[5]))
+except ValueError:
+    configured_max_out = 8192
+perm_mode = sys.argv[6].strip() or "auto"
+config_path = pathlib.Path(sys.argv[7])
+api_key = sys.argv[8] or "local"
+test_only = sys.argv[9] == "1"
+reasoning_mode = sys.argv[10].strip().lower() or "auto"
+secondary_raw_url = sys.argv[11].strip()
+secondary_api_key = sys.argv[12] or "local"
+vision_enabled = sys.argv[13].strip().lower() not in ("false", "0", "no")
+quiet = os.environ.get("LLAMA_SYNC_QUIET", "") == "1"
+
+THINKING_MODEL_RE = re.compile(
+    r"(qwen3|qwq|deepseek-r1|r1-|glm-4\.5|glm-4\.6|glm-5|gpt-oss|thinking|reason)",
+    re.IGNORECASE,
+)
+
+
+def normalize_url(raw: str) -> str:
+    u = raw.strip().rstrip("/")
+    if not u:
+        return ""
+    if not u.endswith("/v1") and "/v1/" not in u:
+        parts = u.split("://", 1)[-1].split("/", 1)
+        if len(parts) == 1:
+            u = f"{u}/v1"
+    return u
+
+
+def should_enable_reasoning(model_id: str, engine: str) -> bool:
+    if reasoning_mode in ("enabled", "true", "1", "yes"):
+        return True
+    if reasoning_mode in ("disabled", "false", "0", "no"):
+        return False
+    # Auto mode: enable on known reasoning families or Strata Qwen3.8 defaults
+    if THINKING_MODEL_RE.search(model_id):
+        return True
+    return engine == "strata" and "qwen3" in model_id.lower()
+
+
+def probe_endpoint(base_url: str, key: str, forced_engine: str, mock_file: str = "") -> dict:
+    server_root = base_url[:-3] if base_url.endswith("/v1") else base_url
+    headers = {"Accept": "application/json"}
+    if key and key != "local":
+        headers["Authorization"] = f"Bearer {key}"
+
+    models: list[str] = []
+    reachable = False
+    auth_failed = False
+    health_status = "unknown"
+    detected_engine = forced_engine if forced_engine in ("strata", "llamacpp") else "unknown"
+    detected_n_ctx: int | None = None
+
+    if mock_file and pathlib.Path(mock_file).is_file():
+        payload = json.loads(pathlib.Path(mock_file).read_text(encoding="utf-8"))
+        reachable = True
+        health_status = "ok"
+    else:
+        payload = {}
+        try:
+            req = urllib.request.Request(f"{base_url}/models", headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                reachable = True
+                health_status = "ok"
+        except urllib.error.HTTPError as http_err:
+            if http_err.code in (401, 403):
+                auth_failed = True
+                health_status = f"http_{http_err.code}_unauthorized"
+        except Exception:
+            reachable = False
+
+        # Probe llama.cpp `/props` to fingerprint `llama-server` AND read its exact `-c` (`n_ctx`)!
+        if not auth_failed:
+            try:
+                preq = urllib.request.Request(f"{server_root}/props", headers=headers, method="GET")
+                with urllib.request.urlopen(preq, timeout=2) as presp:
+                    pdata = json.loads(presp.read().decode("utf-8", errors="replace"))
+                    if isinstance(pdata, dict) and ("default_generation_settings" in pdata or "total_slots" in pdata):
+                        if detected_engine == "unknown":
+                            detected_engine = "llamacpp"
+                        gen_cfg = pdata.get("default_generation_settings") or {}
+                        n_ctx = gen_cfg.get("n_ctx")
+                        if isinstance(n_ctx, int) and n_ctx >= 2048:
+                            detected_n_ctx = n_ctx
+                        reachable = True
+            except Exception:
+                pass
+
+        if not reachable and not auth_failed:
+            try:
+                hreq = urllib.request.Request(f"{server_root}/health", headers=headers, method="GET")
+                with urllib.request.urlopen(hreq, timeout=2) as hresp:
+                    hdata = json.loads(hresp.read().decode("utf-8", errors="replace"))
+                    health_status = str(hdata.get("status", "reachable"))
+                    reachable = True
+            except Exception:
+                health_status = "unreachable"
+
+    if isinstance(payload, dict):
+        for item in payload.get("data") or []:
+            if isinstance(item, dict) and item.get("id"):
+                mid = str(item["id"]).strip()
+                if mid and mid not in models:
+                    models.append(mid)
+                if detected_engine == "unknown":
+                    owned_by = str(item.get("owned_by", "")).lower()
+                    if "strata" in owned_by or "flash-next" in mid.lower():
+                        detected_engine = "strata"
+                    elif "llamacpp" in owned_by or mid.lower().endswith(".gguf"):
+                        detected_engine = "llamacpp"
+        for item in payload.get("models") or []:
+            if isinstance(item, dict):
+                mid = str(item.get("model") or item.get("name") or "").strip()
+                if mid and mid not in models:
+                    models.append(mid)
+
+    if detected_engine == "unknown":
+        first_mid = models[0].lower() if models else ""
+        if "flash-next" in first_mid or "strata" in first_mid or (key != "local" and key.startswith("sk-strata")):
+            detected_engine = "strata"
+        elif first_mid.endswith(".gguf") or any(m.lower().endswith(".gguf") for m in models):
+            detected_engine = "llamacpp"
+        elif any("flash-next" in m.lower() or "strata" in m.lower() for m in models):
+            detected_engine = "strata"
+        else:
+            detected_engine = "llamacpp" if forced_engine == "llamacpp" else "strata"
+
+    return {
+        "base_url": base_url,
+        "api_key": key,
+        "engine": detected_engine,
+        "models": models,
+        "reachable": reachable,
+        "auth_failed": auth_failed,
+        "health_status": health_status,
+        "detected_n_ctx": detected_n_ctx,
+    }
+
+
+def build_provider_entry(probe: dict, provider_label: str, fallback_model: str, force_primary_model: str = "") -> tuple[dict, str, int, int]:
+    models = list(probe["models"])
+    if force_primary_model and force_primary_model != "null":
+        chosen = force_primary_model
+        if chosen not in models:
+            models.insert(0, chosen)
+    elif models:
+        chosen = models[0]
+    else:
+        chosen = fallback_model
+        models = [chosen]
+
+    eff_ctx = configured_ctx
+    if probe["detected_n_ctx"] and probe["detected_n_ctx"] < eff_ctx:
+        eff_ctx = probe["detected_n_ctx"]
+
+    eff_out = configured_max_out
+    if eff_out >= eff_ctx:
+        eff_out = max(512, eff_ctx // 4)
+    eff_in = max(1024, eff_ctx - eff_out)
+
+    models_map = {}
+    for mid in models:
+        short_name = pathlib.Path(mid).name if ("/" in mid or "\\" in mid) else mid
+        m_entry = {
+            "name": f"{short_name} ({provider_label})",
+            "tool_call": True,
+            "reasoning": should_enable_reasoning(mid, probe["engine"]),
+            "limit": {
+                "context": eff_ctx,
+                "input": eff_in,
+                "output": eff_out,
+            },
+        }
+        if vision_enabled:
+            m_entry["attachment"] = True
+            m_entry["modalities"] = {
+                "input": ["text", "image"],
+                "output": ["text"],
+            }
+        models_map[mid] = m_entry
+
+    entry = {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": provider_label,
+        "options": {
+            "baseURL": probe["base_url"],
+            "apiKey": probe["api_key"],
+            "timeout": 600000,
+        },
+        "models": models_map,
+    }
+    return entry, chosen, eff_ctx, eff_in
+
+
+primary_url = normalize_url(raw_base_url) or "http://127.0.0.1:8080/v1"
+secondary_url = normalize_url(secondary_raw_url) if secondary_raw_url and secondary_raw_url != "null" else ""
+mock_models_file = os.environ.get("LLAMA_SYNC_MOCK_MODELS_FILE", "")
+
+forced_primary = backend_mode if backend_mode in ("strata", "llamacpp") else "auto"
+primary_probe = probe_endpoint(primary_url, api_key, forced_primary, mock_models_file)
+primary_engine = primary_probe["engine"]
+
+if primary_engine == "llamacpp":
+    primary_provider_id = "llamacpp"
+    primary_label = "llama.cpp (LAN)"
+    primary_fallback = "local-gguf-model"
+else:
+    primary_provider_id = "strata"
+    primary_label = "Strata LLM (LAN)"
+    primary_fallback = "qwen3.8-flash-next"
+
+primary_entry, active_model, eff_ctx, eff_in = build_provider_entry(
+    primary_probe, primary_label, primary_fallback, model_override
+)
+
+providers_dict: dict[str, dict] = {
+    primary_provider_id: primary_entry,
+}
+
+# Handle optional secondary server (e.g., running BOTH Strata on :8080 and llama.cpp on :8081!)
+secondary_probe = None
+secondary_provider_id = ""
+secondary_model = ""
+if secondary_url and secondary_url != primary_url:
+    sec_forced = "llamacpp" if primary_provider_id == "strata" else "strata"
+    secondary_probe = probe_endpoint(secondary_url, secondary_api_key, "auto")
+    secondary_provider_id = "llamacpp" if primary_provider_id == "strata" else "strata"
+    if secondary_provider_id in providers_dict:
+        secondary_provider_id = "secondary"
+    sec_label = "llama.cpp (Secondary LAN)" if secondary_provider_id == "llamacpp" else "Strata LLM (Secondary LAN)"
+    sec_fallback = "local-gguf-model" if secondary_provider_id == "llamacpp" else "qwen3.8-flash-next"
+    sec_entry, secondary_model, _, _ = build_provider_entry(secondary_probe, sec_label, sec_fallback)
+    providers_dict[secondary_provider_id] = sec_entry
+else:
+    # Mirror alias so existing sessions referencing either `strata/<model>` or `llamacpp/<model>` never break
+    alias_id = "llamacpp" if primary_provider_id == "strata" else "strata"
+    alias_label = "llama.cpp (Alias)" if alias_id == "llamacpp" else "Strata (Alias)"
+    providers_dict[alias_id] = {**primary_entry, "name": alias_label}
+
+if perm_mode == "ask":
+    permissions = {"edit": "ask", "bash": "ask", "webfetch": "ask"}
+elif perm_mode == "accept-edits":
+    permissions = {"edit": "allow", "bash": "ask", "webfetch": "allow"}
+else:
+    permissions = {"edit": "allow", "bash": "allow", "webfetch": "allow"}
+
+config_dir = config_path.parent
+instructions = [
+    str(config_dir / "AGENTS.md"),
+    str(config_dir / "rules" / "*.md"),
+]
+
+small_model_ref = f"{primary_provider_id}/{active_model}"
+if secondary_probe and secondary_probe["reachable"] and secondary_model:
+    small_model_ref = f"{secondary_provider_id}/{secondary_model}"
+
+opencode_cfg = {
+    "$schema": "https://opencode.ai/config.json",
+    "snapshot": False,
+    "lsp": False,
+    "watcher": {
+        "ignore": [
+            "*.db",
+            "*.db-*",
+            "*.sqlite*",
+            "*.log*",
+            "*.tar",
+            "*.tar.gz",
+            "*.tgz",
+            "*.zip",
+            ".storage/**",
+            "backups/**",
+            "deps/**",
+            "tts/**",
+            "media/**",
+            "www/**",
+            "custom_components/**",
+            ".cloud/**",
+            "__pycache__/**",
+        ]
+    },
+    "provider": providers_dict,
+    "model": f"{primary_provider_id}/{active_model}",
+    "small_model": small_model_ref,
+    "agent": {
+        "build": {"temperature": 0.15},
+        "plan": {"temperature": 0.15},
+    },
+    "instructions": instructions,
+    "permission": permissions,
+}
+
+config_path.write_text(json.dumps(opencode_cfg, indent=2) + "\n", encoding="utf-8")
+
+parsed_host = (urllib.parse.urlparse(primary_url).hostname or "").lower()
+is_loopback = parsed_host in ("127.0.0.1", "localhost", "::1")
+
+if not quiet:
+    if is_loopback:
+        print(
+            f"[llm-sync] WARNING: baseURL uses '{parsed_host}', which points inside the Home Assistant container itself — NOT your remote PC!"
+        )
+        print("           Set `llm_base_url` in the Add-on Configuration tab to your main machine's LAN IP (e.g. http://192.168.1.50:8080/v1).")
+    if primary_probe["auth_failed"]:
+        print(f"[llm-sync] ERROR: Server at {primary_url} returned 401/403 Unauthorized!")
+        print("           If running Strata on 0.0.0.0, run `strata connect opencode` on your main PC and paste `apiKey` into `llm_api_key`.")
+        if test_only:
+            sys.exit(1)
+    elif primary_probe["reachable"]:
+        n_ctx_note = f" [auto-clamped from llama.cpp /props n_ctx={primary_probe['detected_n_ctx']}]" if primary_probe["detected_n_ctx"] else ""
+        print(
+            f"[llm-sync] Connected to {primary_label} at {primary_url} (mode={backend_mode} -> {primary_provider_id}){n_ctx_note}"
+        )
+        print(
+            f"[llm-sync] Active model: {primary_provider_id}/{active_model} (ctx={eff_ctx}, in={eff_in}, reasoning={primary_entry['models'][active_model]['reasoning']})"
+        )
+        if secondary_probe:
+            sec_state = "connected" if secondary_probe["reachable"] else "configured (offline)"
+            print(f"[llm-sync] Secondary server ({secondary_provider_id}): {secondary_url} [{sec_state}] — switch live anytime in OpenCode via `/models`!")
+        if test_only and not mock_models_file:
+            t0 = time.monotonic()
+            headers = {"Accept": "application/json", "Content-Type": "application/json"}
+            if api_key and api_key != "local":
+                headers["Authorization"] = f"Bearer {api_key}"
+            ping_body = json.dumps(
+                {
+                    "model": active_model,
+                    "messages": [{"role": "user", "content": "Call the ping_ha tool."}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "ping_ha",
+                                "description": "Test tool call connectivity",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "max_tokens": 128,
+                    "temperature": 0.0,
+                }
+            ).encode("utf-8")
+            try:
+                creq = urllib.request.Request(f"{primary_url}/chat/completions", data=ping_body, headers=headers, method="POST")
+                with urllib.request.urlopen(creq, timeout=60) as cresp:
+                    cdata = json.loads(cresp.read().decode("utf-8", errors="replace"))
+                    dt_ms = int((time.monotonic() - t0) * 1000)
+                    msg = (cdata.get("choices") or [{}])[0].get("message", {})
+                    has_tc = bool(msg.get("tool_calls"))
+                    print(f"[llm-sync] Remote chat + tool-call test PASSED in {dt_ms}ms (tool_call_emitted={has_tc})")
+            except Exception as exc:
+                print(f"[llm-sync] Remote chat/tool test FAILED: {exc}")
+                sys.exit(1)
+    else:
+        print(f"[llm-sync] Wrote {config_path} pointing to {primary_url} (model: {primary_provider_id}/{active_model})")
+        print(f"[llm-sync] Note: Remote server at {primary_url} is not reachable right now.")
+        print("           • For Strata:    strata serve --host 0.0.0.0 --port 8080")
+        print("           • For llama.cpp: llama-server -m model.gguf --host 0.0.0.0 --port 8080 --jinja -c 32768")
+        if test_only:
+            sys.exit(1)
+PYEOF

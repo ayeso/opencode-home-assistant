@@ -1,0 +1,738 @@
+#!/usr/bin/env python3
+"""
+ha-ws-tool — Deterministic Home Assistant WebSocket, Context-Pack & Semantic Linter
+Backs `ha-api` and the OpenCode `ha-harness.js` plugin so local `llama.cpp` models
+can inspect automation traces, create Storage helpers & Lovelace dashboards live,
+discover installed HACS custom cards, and catch YAML/entity mistakes automatically.
+"""
+import base64
+import datetime
+import difflib
+import json
+import os
+import pathlib
+import re
+import socket
+import struct
+import sys
+import urllib.request
+
+try:
+    import yaml  # type: ignore
+except (ImportError, SystemError):
+    yaml = None
+
+KNOWN_ENTITY_DOMAINS = {
+    "air_quality", "alarm_control_panel", "automation", "Assist_satellite",
+    "binary_sensor", "button", "calendar", "camera", "climate", "conversation",
+    "counter", "cover", "date", "datetime", "device_tracker", "event", "fan",
+    "humidifier", "image", "input_boolean", "input_button", "input_datetime",
+    "input_number", "input_select", "input_text", "lawn_mower", "light", "lock",
+    "media_player", "notify", "number", "person", "remote", "scene", "schedule",
+    "script", "select", "sensor", "siren", "stt", "sun", "switch", "text",
+    "time", "timer", "todo", "tts", "update", "vacuum", "valve", "wake_word",
+    "water_heater", "weather", "zone",
+}
+
+ENTITY_ID_RE = re.compile(r"\b([a-z_]+)\.([a-z0-9_]+)\b")
+JINJA_UNSAFE_STATE_RE = re.compile(r"\bstates\.([a-z_]+)\.([a-z0-9_]+)\.state\b")
+JINJA_STATES_CALL_RE = re.compile(
+    r"\b(?:states|is_state|is_state_attr|state_attr)\(\s*['\"]([a-z_]+\.[a-z0-9_]+)['\"]"
+)
+UNSAFE_FLOAT_INT_RE = re.compile(r"\|\s*(?:float|int)\s*(?!\()")
+
+
+# ------------------------------------------------------------------------------
+# YAML Loader Supporting Home Assistant Tags (!include*, !secret, !input, !env_var)
+# ------------------------------------------------------------------------------
+def load_ha_yaml_or_json(raw_text: str, suffix: str = ".yaml"):
+    if suffix.lower() == ".json":
+        return json.loads(raw_text)
+    if yaml is None:
+        return json.loads(raw_text)
+
+    class HALoader(yaml.SafeLoader):
+        pass
+
+    for tag in (
+        "!include",
+        "!include_dir_list",
+        "!include_dir_named",
+        "!include_dir_merge_list",
+        "!include_dir_merge_named",
+        "!secret",
+        "!env_var",
+        "!input",
+    ):
+        HALoader.add_constructor(
+            tag, lambda loader, node, t=tag: f"{t} {loader.construct_scalar(node)}"
+        )
+
+    docs = list(yaml.load_all(raw_text, Loader=HALoader))
+    return docs[0] if len(docs) == 1 else docs
+
+
+# ------------------------------------------------------------------------------
+# Minimal Dependency-Free RFC 6455 WebSocket Client for Supervisor WS API
+# ------------------------------------------------------------------------------
+class HAWebSocket:
+    def __init__(self, host: str, port: int, ws_path: str, token: str):
+        self.host = host
+        self.port = port
+        self.ws_path = ws_path
+        self.token = token
+        self.sock: socket.socket | None = None
+        self._msg_id = 0
+
+    def __enter__(self):
+        sock = socket.create_connection((self.host, self.port), timeout=10)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {self.ws_path} HTTP/1.1\r\n"
+            f"Host: {self.host}:{self.port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(req.encode("ascii"))
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = sock.recv(1024)
+            if not chunk:
+                sock.close()
+                raise RuntimeError("Empty response from Home Assistant WebSocket")
+            resp += chunk
+        if b" 101 " not in resp.split(b"\r\n", 1)[0]:
+            sock.close()
+            raise RuntimeError("Failed to upgrade Home Assistant WebSocket")
+
+        self.sock = sock
+        first = self._recv_json()
+        if first.get("type") != "auth_required":
+            raise RuntimeError("Unexpected WebSocket handshake state")
+        self._send_text(json.dumps({"type": "auth", "access_token": self.token}))
+        auth_res = self._recv_json()
+        if auth_res.get("type") != "auth_ok":
+            raise RuntimeError(f"WebSocket authentication failed: {auth_res}")
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.sock:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+
+    def _send_text(self, text: str) -> None:
+        assert self.sock is not None
+        payload = text.encode("utf-8")
+        mask_key = os.urandom(4)
+        header = bytearray([0x81])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + mask_key + masked)
+
+    def _recv_exact(self, n: int) -> bytes:
+        assert self.sock is not None
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("WebSocket closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _recv_json(self) -> dict:
+        assert self.sock is not None
+        while True:
+            b1, b2 = self._recv_exact(2)
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                (length,) = struct.unpack("!H", self._recv_exact(2))
+            elif length == 127:
+                (length,) = struct.unpack("!Q", self._recv_exact(8))
+            mask_key = self._recv_exact(4) if masked else b""
+            data = self._recv_exact(length)
+            if masked:
+                data = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
+            if opcode == 0x8:
+                raise EOFError("WebSocket closed by server")
+            if opcode == 0x9:
+                self.sock.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
+                continue
+            if opcode == 0x1:
+                return json.loads(data.decode("utf-8"))
+
+    def call(self, payload: dict) -> dict:
+        self._msg_id += 1
+        mid = self._msg_id
+        self._send_text(json.dumps({"id": mid, **payload}))
+        while True:
+            res = self._recv_json()
+            if res.get("id") == mid:
+                return res
+
+
+# ------------------------------------------------------------------------------
+# Lovelace Sections Normalizer (Turns LLM shorthand into valid HA 2024.3+ Grid)
+# ------------------------------------------------------------------------------
+def normalize_lovelace_config(cfg: dict) -> tuple[dict, list[str]]:
+    notes: list[str] = []
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("views"), list):
+        return cfg, notes
+
+    for v_idx, view in enumerate(cfg["views"]):
+        if not isinstance(view, dict):
+            continue
+        sections = view.get("sections")
+        if isinstance(sections, list):
+            if not view.get("type"):
+                view["type"] = "sections"
+                notes.append(f"View #{v_idx + 1}: auto-set `type: sections`.")
+            for s_idx, sec in enumerate(sections):
+                if not isinstance(sec, dict):
+                    continue
+                if sec.get("type") != "grid":
+                    sec["type"] = "grid"
+                sec_title = sec.pop("title", None)
+                cards = sec.setdefault("cards", [])
+                if sec_title and isinstance(cards, list):
+                    has_heading = any(
+                        isinstance(c, dict) and c.get("type") == "heading" for c in cards[:2]
+                    )
+                    if not has_heading:
+                        cards.insert(
+                            0,
+                            {
+                                "type": "heading",
+                                "heading": str(sec_title),
+                                "heading_style": "title",
+                            },
+                        )
+                        notes.append(
+                            f"View #{v_idx + 1} Section #{s_idx + 1}: converted shorthand `title: {sec_title}` into a `type: heading` card inside `type: grid`."
+                        )
+    return cfg, notes
+
+
+# ------------------------------------------------------------------------------
+# Semantic Home Assistant YAML + Live Entity Fuzzy Linter
+# ------------------------------------------------------------------------------
+def load_known_entities(cache_file: pathlib.Path, api_base: str, token: str) -> set[str]:
+    entities: set[str] = set()
+    if cache_file.is_file():
+        for line in cache_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            ent_id = line.split("\t", 1)[0].strip()
+            if "." in ent_id:
+                entities.add(ent_id)
+    if not entities and token:
+        try:
+            req = urllib.request.Request(
+                f"{api_base}/states",
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                for item in data:
+                    if isinstance(item, dict) and item.get("entity_id"):
+                        entities.add(str(item["entity_id"]))
+        except Exception:
+            pass
+    return entities
+
+
+def collect_automation_and_lovelace_issues(node, path_str: str, issues: list[str], referenced_entities: set[str]):
+    if isinstance(node, dict):
+        # 1. Detect legacy `platform:` inside triggers
+        if "platform" in node and ("entity_id" in node or "at" in node or "event" in node or "value_template" in node):
+            if "triggers" in path_str or "trigger" in path_str:
+                issues.append(
+                    f"{path_str}: Uses legacy `platform: {node.get('platform')}`. Prefer modern HA 2024.10+ `trigger: {node.get('platform')}`."
+                )
+
+        # 2. Detect legacy `service:` in actions/sequences
+        if "service" in node and isinstance(node.get("service"), str) and "." in node["service"]:
+            if "tap_action" not in path_str and "hold_action" not in path_str and "double_tap_action" not in path_str:
+                issues.append(
+                    f"{path_str}: Uses legacy `service: {node['service']}`. Prefer modern HA 2024.10+ `action: {node['service']}`."
+                )
+
+        # 3. Critical `choose:` bug: `actions:` instead of `sequence:` inside choose branches!
+        if "choose[" in path_str and path_str.endswith("]") and "conditions" in node and "actions" in node and "sequence" not in node:
+            issues.append(
+                f"ERROR at {path_str}: Inside `choose:` branches, Home Assistant requires `sequence:` (NOT `actions:`). Rename `actions:` to `sequence:`."
+            )
+
+        # 4. Collect entity_id / entity fields
+        for ekey in ("entity_id", "entity", "entities"):
+            val = node.get(ekey)
+            if isinstance(val, str):
+                for part in val.split(","):
+                    cand = part.strip()
+                    if cand and cand != "all" and not cand.startswith("!"):
+                        dom = cand.split(".", 1)[0]
+                        if "." in cand and dom in KNOWN_ENTITY_DOMAINS:
+                            referenced_entities.add(cand)
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, str) and "." in item and not item.startswith("!"):
+                        dom = item.split(".", 1)[0]
+                        if dom in KNOWN_ENTITY_DOMAINS:
+                            referenced_entities.add(item.strip())
+                    elif isinstance(item, dict) and isinstance(item.get("entity"), str):
+                        cand = item["entity"].strip()
+                        if "." in cand and cand.split(".", 1)[0] in KNOWN_ENTITY_DOMAINS:
+                            referenced_entities.add(cand)
+
+        for k, v in node.items():
+            collect_automation_and_lovelace_issues(v, f"{path_str}.{k}", issues, referenced_entities)
+
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            collect_automation_and_lovelace_issues(item, f"{path_str}[{idx}]", issues, referenced_entities)
+
+    elif isinstance(node, str) and ("{{" in node or "{%" in node):
+        for m in JINJA_UNSAFE_STATE_RE.finditer(node):
+            ent = f"{m.group(1)}.{m.group(2)}"
+            referenced_entities.add(ent)
+            issues.append(
+                f"{path_str}: Unsafe Jinja `states.{ent}.state` (errors on startup/unavailable). Use `states('{ent}')` instead."
+            )
+        for m in JINJA_STATES_CALL_RE.finditer(node):
+            referenced_entities.add(m.group(1))
+        if UNSAFE_FLOAT_INT_RE.search(node):
+            issues.append(
+                f"{path_str}: Jinja `| float` or `| int` without default value can fail when sensor is `unknown`/`unavailable`. Use `| float(0)` or `| int(0)`."
+            )
+
+
+def cmd_lint(target_file: pathlib.Path, cache_file: pathlib.Path, api_base: str, token: str) -> int:
+    if not target_file.is_file():
+        print(f"Error: File not found: {target_file}", file=sys.stderr)
+        return 1
+
+    raw = target_file.read_text(encoding="utf-8", errors="replace")
+    try:
+        parsed = load_ha_yaml_or_json(raw, target_file.suffix)
+    except Exception as exc:
+        print(f"SYNTAX ERROR in {target_file}:\n  {exc}")
+        return 2
+
+    issues: list[str] = []
+    referenced_entities: set[str] = set()
+    is_blueprint = isinstance(parsed, dict) and "blueprint" in parsed
+    if not is_blueprint:
+        collect_automation_and_lovelace_issues(parsed, "root", issues, referenced_entities)
+
+    known = load_known_entities(cache_file, api_base, token)
+    missing_msgs: list[str] = []
+    if known and referenced_entities:
+        known_list = sorted(known)
+        for ent in sorted(referenced_entities):
+            # Skip newly defined helpers/templates/scenes inside the same file
+            dom, slug = ent.split(".", 1)
+            if isinstance(parsed, dict) and dom in parsed and isinstance(parsed.get(dom), dict) and slug in parsed[dom]:
+                continue
+            if ent not in known:
+                same_domain = [k for k in known_list if k.startswith(f"{dom}.")]
+                suggestions = difflib.get_close_matches(ent, same_domain or known_list, n=3, cutoff=0.45)
+                if suggestions:
+                    missing_msgs.append(
+                        f"Entity `{ent}` not found in live HA states. Closest matches: {', '.join(suggestions)}"
+                    )
+                else:
+                    missing_msgs.append(
+                        f"Entity `{ent}` not found in live HA states (verify with `ha-api states --compact {dom}`)."
+                    )
+
+    has_hard_error = any(msg.startswith("ERROR") for msg in issues)
+    if not issues and not missing_msgs:
+        print(f"OK: {target_file.name} passed syntax, HA 2024.10+ schema, Jinja safety, and live entity checks ({len(referenced_entities)} entities verified).")
+        return 0
+
+    print(f"Validation findings for {target_file}:")
+    for msg in issues:
+        print(f"  - {msg}")
+    for msg in missing_msgs:
+        print(f"  - [Entity Check] {msg}")
+    return 2 if has_hard_error else 0
+
+
+# ------------------------------------------------------------------------------
+# CLI Dispatcher
+# ------------------------------------------------------------------------------
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("Usage: ha-ws-tool <lovelace|resources|trace|helper|context-pack|lint> ...", file=sys.stderr)
+        return 1
+
+    subcmd = sys.argv[1]
+    args = sys.argv[2:]
+
+    ws_host = os.environ.get("HA_WS_HOST", "supervisor")
+    ws_port = int(os.environ.get("HA_WS_PORT", "80"))
+    ws_path = os.environ.get("HA_WS_PATH", "/core/websocket")
+    api_base = os.environ.get("HA_API_BASE", "http://supervisor/core/api")
+    cache_file = pathlib.Path(os.environ.get("HA_CACHE_FILE", "/tmp/ha_entity_cache.tsv"))
+    token = os.environ.get("SUPERVISOR_TOKEN") or os.environ.get("HASSIO_TOKEN") or ""
+
+    if subcmd == "lint":
+        if not args:
+            print("Usage: ha-api lint <yaml_or_json_file>", file=sys.stderr)
+            return 1
+        return cmd_lint(pathlib.Path(args[0]), cache_file, api_base, token)
+
+    if not token:
+        print("Error: SUPERVISOR_TOKEN is not set.", file=sys.stderr)
+        return 1
+
+    if subcmd == "lovelace":
+        action = args[0] if args else "list"
+        extra = args[1:]
+        with HAWebSocket(ws_host, ws_port, ws_path, token) as ws:
+            if action == "list":
+                res = ws.call({"type": "lovelace/dashboards/list"})
+                if not res.get("success"):
+                    raise SystemExit(f"Error listing dashboards: {res.get('error')}")
+                out = [{"url_path": "default", "title": "Overview (Default)", "mode": "storage"}]
+                out.extend(res.get("result") or [])
+                print(json.dumps(out, indent=2))
+
+            elif action == "get":
+                url_path = extra[0] if extra else "default"
+                as_json = "--json" in extra
+                req_payload: dict = {"type": "lovelace/config"}
+                if url_path and url_path not in ("default", "lovelace", "--json"):
+                    req_payload["url_path"] = url_path
+                res = ws.call(req_payload)
+                if not res.get("success"):
+                    raise SystemExit(f"Error fetching dashboard '{url_path}': {res.get('error')}")
+                cfg = res.get("result") or {}
+                if yaml is not None and not as_json:
+                    print(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
+                else:
+                    print(json.dumps(cfg, indent=2))
+
+            elif action == "create":
+                if len(extra) < 2:
+                    raise SystemExit("Usage: ha-api dashboard-create <url-path> <title> [icon]")
+                raw_slug = extra[0].strip().lower().replace("_", "-").replace(" ", "-")
+                url_path = raw_slug if "-" in raw_slug else f"ai-{raw_slug}"
+                title = extra[1].strip()
+                icon = extra[2].strip() if len(extra) >= 3 else "mdi:view-dashboard"
+
+                existing_res = ws.call({"type": "lovelace/dashboards/list"})
+                for d in existing_res.get("result") or []:
+                    if isinstance(d, dict) and d.get("url_path") == url_path:
+                        print(json.dumps({"status": "already_exists", "url_path": url_path, "dashboard": d}))
+                        return 0
+
+                create_res = ws.call(
+                    {
+                        "type": "lovelace/dashboards/create",
+                        "url_path": url_path,
+                        "title": title,
+                        "icon": icon,
+                        "show_in_sidebar": True,
+                        "require_admin": False,
+                    }
+                )
+                if not create_res.get("success"):
+                    raise SystemExit(f"Error creating dashboard '{url_path}': {create_res.get('error')}")
+                print(json.dumps({"status": "created", "url_path": url_path, "result": create_res.get("result")}))
+
+            elif action == "save":
+                if len(extra) < 2:
+                    raise SystemExit("Usage: ha-api dashboard-save <url-path|default> <yaml_or_json_file>")
+                url_path = extra[0].strip()
+                src_file = pathlib.Path(extra[1])
+                if not src_file.is_file():
+                    raise SystemExit(f"Error: File not found: {src_file}")
+
+                new_cfg = load_ha_yaml_or_json(src_file.read_text(encoding="utf-8"), src_file.suffix)
+                if not isinstance(new_cfg, dict) or "views" not in new_cfg or not isinstance(new_cfg["views"], list):
+                    raise SystemExit("Error: Dashboard configuration must be a mapping containing a top-level 'views:' list.")
+
+                new_cfg, norm_notes = normalize_lovelace_config(new_cfg)
+
+                if os.environ.get("HA_AUTO_BACKUP", "true") == "true":
+                    get_payload: dict = {"type": "lovelace/config"}
+                    if url_path not in ("default", "lovelace"):
+                        get_payload["url_path"] = url_path
+                    prev = ws.call(get_payload)
+                    if prev.get("success") and prev.get("result"):
+                        backup_root = pathlib.Path(os.environ.get("HA_BACKUP_ROOT", "/data/backups"))
+                        today_dir = backup_root / datetime.date.today().isoformat()
+                        today_dir.mkdir(parents=True, exist_ok=True)
+                        ts = datetime.datetime.now().strftime("%H%M%S")
+                        safe_slug = url_path.replace("/", "_")
+                        bak_path = today_dir / f"{ts}_lovelace_{safe_slug}.json.bak"
+                        bak_path.write_text(json.dumps(prev["result"], indent=2), encoding="utf-8")
+
+                save_payload: dict = {"type": "lovelace/config/save", "config": new_cfg}
+                if url_path not in ("default", "lovelace"):
+                    save_payload["url_path"] = url_path
+                save_res = ws.call(save_payload)
+                if not save_res.get("success"):
+                    raise SystemExit(f"Error saving dashboard '{url_path}': {save_res.get('error')}")
+                print(
+                    json.dumps(
+                        {
+                            "status": "saved",
+                            "url_path": url_path,
+                            "views": len(new_cfg["views"]),
+                            "normalizations": norm_notes,
+                        }
+                    )
+                )
+        return 0
+
+    if subcmd == "resources":
+        with HAWebSocket(ws_host, ws_port, ws_path, token) as ws:
+            res = ws.call({"type": "lovelace/resources"})
+            if not res.get("success"):
+                raise SystemExit(f"Error fetching Lovelace resources: {res.get('error')}")
+            items = res.get("result") or []
+            print(json.dumps(items, indent=2))
+        return 0
+
+    if subcmd == "trace":
+        target_ent = args[0].strip() if args else ""
+        item_id_filter = target_ent.split(".", 1)[1] if target_ent.startswith("automation.") else target_ent
+        with HAWebSocket(ws_host, ws_port, ws_path, token) as ws:
+            list_req: dict = {"type": "trace/list", "domain": "automation"}
+            res = ws.call(list_req)
+            if not res.get("success"):
+                raise SystemExit(f"Error listing automation traces: {res.get('error')}")
+            traces = res.get("result") or []
+            if item_id_filter:
+                traces = [
+                    t for t in traces
+                    if item_id_filter.lower() in str(t.get("item_id", "")).lower()
+                ]
+            if not traces:
+                print(f"No recent execution traces found{f' matching {target_ent}' if target_ent else ''}.")
+                return 0
+
+            # Sort newest first
+            traces.sort(key=lambda t: str(t.get("timestamp", {}).get("start", "")), reverse=True)
+            if not item_id_filter:
+                summary = [
+                    {
+                        "item_id": t.get("item_id"),
+                        "run_id": t.get("run_id"),
+                        "start": t.get("timestamp", {}).get("start"),
+                        "state": t.get("state"),
+                        "script_execution": t.get("script_execution"),
+                        "last_step": t.get("last_step"),
+                        "error": t.get("error"),
+                    }
+                    for t in traces[:15]
+                ]
+                print(json.dumps(summary, indent=2))
+                return 0
+
+            latest = traces[0]
+            detail = ws.call(
+                {
+                    "type": "trace/get",
+                    "domain": "automation",
+                    "item_id": latest["item_id"],
+                    "run_id": latest["run_id"],
+                }
+            )
+            if not detail.get("success"):
+                print(json.dumps(latest, indent=2))
+                return 0
+            dres = detail.get("result") or {}
+            compact_trace = {
+                "item_id": latest.get("item_id"),
+                "run_id": latest.get("run_id"),
+                "timestamp": dres.get("timestamp"),
+                "state": dres.get("state"),
+                "script_execution": dres.get("script_execution"),
+                "last_step": dres.get("last_step"),
+                "error": dres.get("error"),
+                "trigger": dres.get("context", {}),
+                "steps": {
+                    step_path: [
+                        {
+                            "timestamp": s.get("timestamp"),
+                            "result": s.get("result"),
+                            "error": s.get("error"),
+                            "changed_variables": s.get("changed_variables"),
+                        }
+                        for s in (step_list or [])
+                    ]
+                    for step_path, step_list in (dres.get("trace") or {}).items()
+                },
+            }
+            print(json.dumps(compact_trace, indent=2))
+        return 0
+
+    if subcmd == "helper":
+        action = args[0] if args else "list"
+        supported_domains = (
+            "input_boolean",
+            "input_number",
+            "input_select",
+            "input_text",
+            "input_datetime",
+            "timer",
+            "counter",
+        )
+        with HAWebSocket(ws_host, ws_port, ws_path, token) as ws:
+            if action == "list":
+                dom_filter = args[1] if len(args) >= 2 else ""
+                domains = [dom_filter] if dom_filter in supported_domains else list(supported_domains)
+                out = {}
+                for dom in domains:
+                    res = ws.call({"type": f"{dom}/list"})
+                    if res.get("success") and res.get("result"):
+                        out[dom] = res["result"]
+                print(json.dumps(out, indent=2))
+                return 0
+
+            if action == "create":
+                if len(args) < 3:
+                    raise SystemExit(
+                        "Usage: ha-api helper-create <input_boolean|input_number|input_select|input_text|input_datetime|timer|counter> <Name> ['{\"icon\":\"mdi:...\"}']"
+                    )
+                dom = args[1].strip()
+                if dom not in supported_domains:
+                    raise SystemExit(f"Unsupported helper domain '{dom}'. Supported: {', '.join(supported_domains)}")
+                name = args[2].strip()
+                extra_opts = json.loads(args[3]) if len(args) >= 4 and args[3].strip() else {}
+                payload = {"type": f"{dom}/create", "name": name, **extra_opts}
+                if dom == "input_number":
+                    payload.setdefault("min", 0)
+                    payload.setdefault("max", 100)
+                    payload.setdefault("step", 1)
+                elif dom == "input_select" and "options" not in payload:
+                    payload["options"] = ["Option 1", "Option 2"]
+                res = ws.call(payload)
+                if not res.get("success"):
+                    raise SystemExit(f"Error creating {dom} helper '{name}': {res.get('error')}")
+                created = res.get("result") or {}
+                slug = created.get("id", "")
+                print(
+                    json.dumps(
+                        {
+                            "status": "created",
+                            "entity_id": f"{dom}.{slug}" if slug else dom,
+                            "helper": created,
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
+
+    if subcmd == "context-pack":
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+        def rest_get(ep: str):
+            req = urllib.request.Request(f"{api_base}/{ep.lstrip('/')}", headers=headers)
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.loads(r.read().decode("utf-8", errors="replace"))
+
+        def rest_tpl(tpl: str) -> str:
+            req = urllib.request.Request(
+                f"{api_base}/template",
+                data=json.dumps({"template": tpl}).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.read().decode("utf-8", errors="replace").strip()
+
+        cfg = rest_get("config")
+        states = rest_get("states")
+        domain_counts: dict[str, int] = {}
+        unavailable_count = 0
+        automations_summary = []
+        for s in states:
+            eid = str(s.get("entity_id", ""))
+            st = str(s.get("state", ""))
+            dom = eid.split(".", 1)[0] if "." in eid else "other"
+            domain_counts[dom] = domain_counts.get(dom, 0) + 1
+            if st in ("unavailable", "unknown"):
+                unavailable_count += 1
+            if dom == "automation":
+                automations_summary.append(
+                    f"{eid} [{st}] — {s.get('attributes', {}).get('friendly_name', '')}"
+                )
+
+        areas_text = ""
+        try:
+            areas_text = rest_tpl(
+                "{% for a in areas() %}- {{ area_name(a) }} (`{{ a }}`): {{ area_entities(a) | length }} entities ({{ area_entities(a)[:8] | join(', ') }}{% if area_entities(a) | length > 8 %}, ...{% endif %})\n{% endfor %}"
+            )
+        except Exception:
+            areas_text = "(Unable to query areas)"
+
+        notify_services = []
+        try:
+            svcs = rest_get("services")
+            for item in svcs:
+                if item.get("domain") == "notify":
+                    notify_services = [f"notify.{k}" for k in (item.get("services") or {}).keys()]
+        except Exception:
+            pass
+
+        resources = []
+        dashboards = []
+        try:
+            with HAWebSocket(ws_host, ws_port, ws_path, token) as ws:
+                r_res = ws.call({"type": "lovelace/resources"})
+                if r_res.get("success"):
+                    resources = [str(x.get("url", "")) for x in (r_res.get("result") or []) if isinstance(x, dict)]
+                d_res = ws.call({"type": "lovelace/dashboards/list"})
+                if d_res.get("success"):
+                    dashboards = [
+                        f"{x.get('url_path')} ({x.get('title')})"
+                        for x in (d_res.get("result") or [])
+                        if isinstance(x, dict)
+                    ]
+        except Exception:
+            pass
+
+        print("=== HOME ASSISTANT SMART HOME CONTEXT PACK ===")
+        print(
+            f"Core Version: {cfg.get('version', 'unknown')} | Location: {cfg.get('location_name', 'Home')} | "
+            f"TZ: {cfg.get('time_zone', 'UTC')} | Temp Unit: {cfg.get('unit_system', {}).get('temperature', '°C')}"
+        )
+        print(f"Total Entities: {len(states)} | Unavailable/Unknown: {unavailable_count}")
+        top_domains = ", ".join(f"{k}:{v}" for k, v in sorted(domain_counts.items(), key=lambda x: -x[1])[:14])
+        print(f"Domains: {top_domains}")
+        print("\n--- Areas / Rooms ---")
+        print(areas_text or "(No areas configured)")
+        print("\n--- Installed Lovelace Frontend / HACS Custom Card Modules ---")
+        custom_cards = [u for u in resources if "opencode-ha-sidebar-icon" not in u]
+        print(", ".join(custom_cards) if custom_cards else "(None — stick strictly to built-in Home Assistant `sections`, `tile`, `gauge`, `history-graph`, `button`, `markdown`, and `media-control` cards!)")
+        print("\n--- Live Storage Dashboards ---")
+        print(", ".join(["default (Overview)", *dashboards]))
+        print("\n--- Notify Services ---")
+        print(", ".join(notify_services) if notify_services else "notify.persistent_notification")
+        if automations_summary:
+            print(f"\n--- Existing Automations ({len(automations_summary)}) ---")
+            for line in automations_summary[:20]:
+                print(f"  {line}")
+        return 0
+
+    print(f"Unknown subcommand: {subcmd}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,225 @@
+import json
+import os
+import pathlib
+import re
+import unittest
+
+try:
+    import yaml  # type: ignore
+except (ImportError, SystemError):
+    yaml = None
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+ADDON_DIR = REPO_ROOT / "opencode-terminal"
+
+
+def load_yaml_simple(text: str) -> dict:
+    if yaml is not None:
+        return yaml.safe_load(text)
+
+    root: dict = {}
+    stack: list[tuple[int, object]] = [(-1, root)]
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        while len(stack) > 1 and indent <= stack[-1][0]:
+            stack.pop()
+
+        parent = stack[-1][1]
+
+        if stripped.startswith("- "):
+            val = stripped[2:].strip().strip("\"'")
+            if isinstance(parent, list):
+                parent.append(val)
+            continue
+
+        if ":" in stripped:
+            key, rest = stripped.split(":", 1)
+            key = key.strip()
+            rest = rest.strip()
+            if not rest:
+                child: dict = {}
+                if isinstance(parent, dict):
+                    parent[key] = child
+                stack.append((indent, child))
+            else:
+                val_str = rest.strip("\"'")
+                if val_str == "true":
+                    val: object = True
+                elif val_str == "false":
+                    val = False
+                elif val_str.isdigit():
+                    val = int(val_str)
+                else:
+                    val = val_str
+                if isinstance(parent, dict):
+                    parent[key] = val
+
+    for list_key in ("arch", "map"):
+        m = re.search(rf"^{list_key}:\s*\n((?:  - .+\n?)+)", text, re.MULTILINE)
+        if m:
+            items = [
+                line.strip()[2:].strip().strip("\"'")
+                for line in m.group(1).strip().splitlines()
+            ]
+            root[list_key] = items
+
+    return root
+
+
+class TestAddonManifests(unittest.TestCase):
+    def test_repository_yaml(self):
+        repo_yaml = REPO_ROOT / "repository.yaml"
+        self.assertTrue(repo_yaml.is_file(), "repository.yaml must exist")
+        data = load_yaml_simple(repo_yaml.read_text(encoding="utf-8"))
+        self.assertIn("name", data)
+        self.assertIn("url", data)
+        self.assertIn("maintainer", data)
+
+    def test_config_yaml_and_translations_sync(self):
+        config_path = ADDON_DIR / "config.yaml"
+        trans_path = ADDON_DIR / "translations" / "en.yaml"
+        self.assertTrue(config_path.is_file())
+        self.assertTrue(trans_path.is_file())
+
+        cfg = load_yaml_simple(config_path.read_text(encoding="utf-8"))
+        trans = load_yaml_simple(trans_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(cfg.get("slug"), "opencode_terminal")
+        self.assertTrue(cfg.get("ingress"))
+        self.assertEqual(cfg.get("ingress_port"), 7681)
+        self.assertTrue(cfg.get("homeassistant_api"))
+        self.assertTrue(cfg.get("hassio_api"))
+
+        options_keys = set(cfg.get("options", {}).keys())
+        schema_keys = set(cfg.get("schema", {}).keys())
+        trans_keys = set(trans.get("configuration", {}).keys())
+
+        for required_key in (
+            "llm_base_url",
+            "llm_model",
+            "llm_context_window",
+            "llm_max_output_tokens",
+            "llm_api_key",
+            "auto_launch_opencode",
+            "permission_mode",
+        ):
+            self.assertIn(required_key, options_keys)
+
+        self.assertEqual(
+            options_keys,
+            schema_keys,
+            "config.yaml options and schema keys must match exactly",
+        )
+        self.assertEqual(
+            options_keys,
+            trans_keys,
+            "translations/en.yaml configuration keys must match config.yaml options",
+        )
+
+    def test_no_deprecated_build_yaml_or_legacy_map(self):
+        cfg = load_yaml_simple((ADDON_DIR / "config.yaml").read_text(encoding="utf-8"))
+        self.assertFalse((ADDON_DIR / "build.yaml").exists())
+        mapped_folders = cfg.get("map", [])
+        self.assertIn("app_config:rw", mapped_folders)
+        self.assertNotIn("addon_config:rw", mapped_folders)
+
+    def test_changelog_has_current_version_section(self):
+        cfg = load_yaml_simple((ADDON_DIR / "config.yaml").read_text(encoding="utf-8"))
+        version = str(cfg.get("version", ""))
+        self.assertTrue(version, "config.yaml must define a version")
+        changelog = (ADDON_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertRegex(
+            changelog,
+            rf"(?m)^##\s+{re.escape(version)}\s*$",
+            f"CHANGELOG.md must include a '## {version}' section for the current version",
+        )
+
+    def test_dockerfile_requirements(self):
+        dockerfile = (ADDON_DIR / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("FROM ghcr.io/home-assistant/${BUILD_ARCH}-base-debian:bookworm", dockerfile)
+        self.assertIn("org.opencontainers.image.title=", dockerfile)
+        self.assertIn("https://opencode.ai/install", dockerfile)
+        self.assertIn("/usr/local/bin/llama-sync", dockerfile)
+        self.assertIn("/usr/local/bin/prepare-ttyd-ui", dockerfile)
+        self.assertIn("/usr/local/bin/register-ha-sidebar-icon", dockerfile)
+        self.assertIn("/usr/local/bin/opencode-entrypoint", dockerfile)
+        self.assertIn("/usr/local/bin/ha-api", dockerfile)
+        self.assertIn("WORKDIR /homeassistant", dockerfile)
+
+    def test_harness_files_skills_and_commands_exist(self):
+        self.assertTrue((ADDON_DIR / "harness" / "AGENTS.md").is_file())
+        self.assertTrue((ADDON_DIR / "harness" / "plugins" / "ha-harness.js").is_file())
+        hooks_json_path = ADDON_DIR / "harness" / "hooks.json"
+        self.assertTrue(hooks_json_path.is_file())
+        hooks_data = json.loads(hooks_json_path.read_text(encoding="utf-8"))
+
+        self.assertIn("ha-session-context", hooks_data)
+        self.assertIn("ha-pre-edit-safety", hooks_data)
+        self.assertIn("ha-post-edit-validate", hooks_data)
+
+        for script_name in ("session_start.sh", "pre_edit_backup.sh", "post_edit_check.sh"):
+            script_path = ADDON_DIR / "harness" / "hooks" / script_name
+            self.assertTrue(script_path.is_file(), f"Missing hook script: {script_name}")
+            if os.name != "nt":
+                self.assertTrue(os.access(script_path, os.X_OK))
+
+        skills_dir = ADDON_DIR / "harness" / "skills"
+        expected_skills = {
+            "ha-automations",
+            "ha-dashboards",
+            "ha-diagnostics",
+            "ha-device-control",
+            "ha-notifications",
+            "ha-helpers",
+            "ha-templates-sensors",
+            "ha-scripts-scenes-blueprints",
+            "ha-energy-climate-presence",
+            "ha-zigbee-zwave-mqtt-esphome",
+            "ha-voice-assist-intents",
+            "ha-packages-organization",
+        }
+        found_skills = set()
+        for skill_md in skills_dir.glob("*/SKILL.md"):
+            content = skill_md.read_text(encoding="utf-8")
+            self.assertTrue(content.startswith("---\n"), f"{skill_md} missing YAML frontmatter")
+            parts = content.split("---", 2)
+            meta = load_yaml_simple(parts[1])
+            self.assertIn("name", meta)
+            self.assertIn("description", meta)
+            found_skills.add(meta["name"])
+        self.assertEqual(found_skills, expected_skills)
+
+        commands_dir = ADDON_DIR / "harness" / "commands"
+        expected_commands = {
+            "dashboard",
+            "inspect-dashboard",
+            "automation",
+            "status",
+            "toggle",
+            "reload",
+            "health",
+            "trace",
+            "inventory",
+        }
+        found_commands = {p.stem for p in commands_dir.glob("*.md")}
+        self.assertEqual(found_commands, expected_commands)
+
+        agents_dir = ADDON_DIR / "harness" / "agents"
+        expected_agents = {"ha-architect", "ha-dashboard-designer", "ha-debugger"}
+        found_agents = {p.stem for p in agents_dir.glob("*.md")}
+        self.assertEqual(found_agents, expected_agents)
+
+    def test_no_crlf_in_container_scripts(self):
+        for p in ADDON_DIR.rglob("*"):
+            if p.is_file() and p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".gif", ".ico"):
+                raw = p.read_bytes()
+                self.assertNotIn(b"\r\n", raw, f"CRLF found in container file {p}")
+
+
+if __name__ == "__main__":
+    unittest.main()

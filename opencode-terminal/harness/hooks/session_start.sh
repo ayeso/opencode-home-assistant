@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# session_start.sh — OpenCode Home Assistant Session Context & Cache Warmer
+# Injects a concise snapshot of the live Home Assistant environment at startup
+# and warms up the entity index cache for ultra-fast, zero-token lookups.
+# ==============================================================================
+
+# Read hook input from stdin if piped
+cat >/dev/null || true
+
+if [ -f /etc/profile.d/opencode-ha.sh ]; then
+    # shellcheck disable=SC1091
+    source /etc/profile.d/opencode-ha.sh 2>/dev/null || true
+fi
+
+HA_VERSION="unknown"
+ENTITY_COUNT="unknown"
+CACHE_FILE="${HA_CACHE_FILE:-/tmp/ha_entity_cache.tsv}"
+
+if [ -n "${SUPERVISOR_TOKEN}" ]; then
+    HA_VERSION=$(curl -fsSL -m 3 -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" http://supervisor/core/api/config 2>/dev/null | jq -r '.version // "unknown"' 2>/dev/null || echo "unknown")
+
+    # Warm up local entity cache
+    RAW_STATES=$(curl -fsSL -m 4 -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" http://supervisor/core/api/states 2>/dev/null || echo "[]")
+    ENTITY_COUNT=$(echo "${RAW_STATES}" | jq 'length' 2>/dev/null || echo "unknown")
+
+    if [ "${ENTITY_COUNT}" != "unknown" ] && [ "${ENTITY_COUNT}" -gt 0 ]; then
+        echo "${RAW_STATES}" | jq -r '
+            .[] | "\(.entity_id)\t\(.state)\t\(.attributes.friendly_name // "")"
+        ' 2>/dev/null > "${CACHE_FILE}.tmp" && mv -f "${CACHE_FILE}.tmp" "${CACHE_FILE}" 2>/dev/null || true
+    fi
+fi
+
+HA_CONF_DIR="/homeassistant"
+[ ! -d "${HA_CONF_DIR}" ] && [ -d "/config" ] && HA_CONF_DIR="/config"
+
+MSG="Connected to live Home Assistant instance (Core version: ${HA_VERSION}, Total Entities: ${ENTITY_COUNT}, Config Dir: ${HA_CONF_DIR}). Entity cache warmed in ${CACHE_FILE}. Use 'ha-api areas', 'ha-api states --compact <filter>', 'ha-api dashboard-create', 'ha-api dashboard-save', and 'ha-api reload automations' for fast execution."
+
+jq -n --arg msg "${MSG}" '{
+  injectSteps: [
+    {
+      systemMessage: {
+        systemMessage: $msg
+      }
+    }
+  ]
+}'

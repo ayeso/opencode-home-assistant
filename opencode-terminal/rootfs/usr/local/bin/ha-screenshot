@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""
+ha-screenshot — Headless Chromium Dashboard Renderer & Shadow DOM Layout Auditor
+Supports AI-configurable custom resolutions (`--size 1280x800`), built-in tablet,
+wall-panel, phone, and desktop presets (`--device ipad-air`, `--device fire-hd-10`,
+`--device nspanel-pro`, etc.), `--orientation landscape|portrait`, `--kiosk`
+(wall-tablet full-screen without sidebar), and `--dark`/`--light` color schemes.
+"""
+import base64
+import json
+import os
+import pathlib
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+
+# CSS viewport presets (CSS pixels, scale factor, mobile/touch flag)
+DEVICE_PRESETS: dict[str, tuple[int, int, float, bool, str]] = {
+    # Wall Panels & Smart Displays
+    "nspanel-pro": (480, 480, 1.0, True, "Sonoff NSPanel Pro / Shelly Wall Display (480x480)"),
+    "nest-hub": (1024, 600, 1.0, True, "Google Nest Hub 7\" / Echo Show 8 (1024x600)"),
+    "echo-show-15": (1920, 1080, 1.0, True, "Amazon Echo Show 15 Wall Display (1920x1080)"),
+    # Popular Wall & Couch Tablets (default landscape)
+    "fire-hd-8": (1280, 800, 1.5, True, "Amazon Fire HD 8 Tablet (1280x800)"),
+    "fire-hd-10": (1280, 800, 1.5, True, "Amazon Fire HD 10 Tablet (1280x800)"),
+    "fire-max-11": (1334, 800, 1.5, True, "Amazon Fire Max 11 Tablet (1334x800)"),
+    "ipad-mini": (1133, 744, 2.0, True, "Apple iPad mini (1133x744 CSS px)"),
+    "ipad": (1180, 820, 2.0, True, "Apple iPad 10th/11th Gen / iPad Air 10.9\" (1180x820 CSS px)"),
+    "ipad-air": (1180, 820, 2.0, True, "Apple iPad Air 11\" (1180x820 CSS px)"),
+    "ipad-pro-11": (1194, 834, 2.0, True, "Apple iPad Pro 11\" (1194x834 CSS px)"),
+    "ipad-pro-13": (1366, 1024, 2.0, True, "Apple iPad Pro 12.9\"/13\" (1366x1024 CSS px)"),
+    "galaxy-tab-a9": (1340, 800, 1.0, True, "Samsung Galaxy Tab A9 (1340x800)"),
+    "galaxy-tab-a9-plus": (1280, 800, 1.5, True, "Samsung Galaxy Tab A9+ 11\" (1280x800 CSS px)"),
+    "galaxy-tab-s9": (1280, 800, 2.0, True, "Samsung Galaxy Tab S9 / S10 (1280x800 CSS px)"),
+    "galaxy-tab-s9-ultra": (1480, 924, 2.0, True, "Samsung Galaxy Tab S9/S10 Ultra 14.6\" (1480x924 CSS px)"),
+    "surface-pro": (1440, 960, 2.0, True, "Microsoft Surface Pro (1440x960 CSS px)"),
+    # Phones (default portrait)
+    "mobile": (390, 844, 2.0, True, "Standard Mobile Phone (390x844 CSS px)"),
+    "iphone-se": (375, 667, 2.0, True, "iPhone SE / Compact Phone (375x667)"),
+    "iphone": (393, 852, 3.0, True, "iPhone 15 / 16 (393x852 CSS px)"),
+    "iphone-pro-max": (430, 932, 3.0, True, "iPhone Pro Max / Plus (430x932 CSS px)"),
+    "pixel": (412, 915, 2.6, True, "Google Pixel / Samsung Galaxy S-Series (412x915 CSS px)"),
+    "galaxy-fold-inner": (690, 828, 2.6, True, "Samsung Galaxy Z Fold Unfolded Inner Screen (690x828 CSS px)"),
+    # Desktops & Monitors
+    "laptop": (1366, 768, 1.0, False, "Compact Laptop (1366x768)"),
+    "desktop": (1440, 900, 1.0, False, "Standard Desktop (1440x900)"),
+    "1080p": (1920, 1080, 1.0, False, "Full HD 1080p Monitor / TV (1920x1080)"),
+    "1440p": (2560, 1440, 1.0, False, "QHD 1440p Monitor (2560x1440)"),
+    "ultrawide": (3440, 1440, 1.0, False, "21:9 Ultrawide Monitor (3440x1440)"),
+}
+
+
+def resolve_viewports(
+    mode: str,
+    device_name: str,
+    custom_size: str,
+    custom_w: int | None,
+    custom_h: int | None,
+    custom_scale: float | None,
+    orientation: str,
+) -> list[tuple[str, int, int, bool, float]]:
+    """Returns list of (label, width, height, is_mobile, scale)."""
+    out: list[tuple[str, int, int, bool, float]] = []
+
+    if custom_size:
+        m = re.match(r"^(\d{2,5})[xX×,:](\d{2,5})$", custom_size.strip())
+        if not m:
+            raise ValueError(f"Invalid --size '{custom_size}'. Expected WxH such as 1280x800 or 1180x820.")
+        w, h = int(m.group(1)), int(m.group(2))
+        is_mob = min(w, h) <= 1024
+        sc = custom_scale if custom_scale is not None else (2.0 if w <= 500 else 1.0)
+        out.append((f"custom_{w}x{h}", w, h, is_mob, sc))
+    elif custom_w and custom_h:
+        is_mob = min(custom_w, custom_h) <= 1024
+        sc = custom_scale if custom_scale is not None else 1.0
+        out.append((f"custom_{custom_w}x{custom_h}", custom_w, custom_h, is_mob, sc))
+    elif device_name:
+        key = re.sub(r"[^a-z0-9]+", "-", device_name.strip().lower()).strip("-")
+        preset = DEVICE_PRESETS.get(key)
+        if not preset:
+            # Longest-key-first substring fallback (so "ipad-pro-13-m4" -> "ipad-pro-13", not generic "ipad")
+            for k, v in sorted(DEVICE_PRESETS.items(), key=lambda x: len(x[0]), reverse=True):
+                if k in key or key in k:
+                    key, preset = k, v
+                    break
+        if not preset:
+            raise ValueError(
+                f"Unknown --device preset '{device_name}'. Run `ha-api screenshot --list-devices` or pass `--size <WxH>` (e.g. `--size 1280x800`)."
+            )
+        w, h, sc, is_mob, _ = preset
+        if custom_scale is not None:
+            sc = custom_scale
+        out.append((key, w, h, is_mob, sc))
+    else:
+        if mode in ("desktop", "both"):
+            out.append(("desktop", 1440, 900, False, custom_scale or 1.0))
+        if mode in ("mobile", "both"):
+            out.append(("mobile", 390, 844, True, custom_scale or 2.0))
+
+    if orientation in ("landscape", "portrait"):
+        adjusted = []
+        for label, w, h, is_mob, sc in out:
+            if orientation == "landscape" and w < h:
+                w, h = h, w
+                label = f"{label}_landscape"
+            elif orientation == "portrait" and w > h:
+                w, h = h, w
+                label = f"{label}_portrait"
+            adjusted.append((label, w, h, is_mob, sc))
+        return adjusted
+
+    return out
+
+
+class CDPClient:
+    def __init__(self, ws_url: str):
+        without_scheme = ws_url.split("://", 1)[1]
+        host_port, path = without_scheme.split("/", 1)
+        host, port_s = host_port.split(":", 1)
+        self.host = host
+        self.port = int(port_s)
+        self.path = "/" + path
+        self.sock: socket.socket | None = None
+        self._id = 0
+
+    def __enter__(self):
+        sock = socket.create_connection((self.host, self.port), timeout=15)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {self.path} HTTP/1.1\r\n"
+            f"Host: {self.host}:{self.port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(req.encode("ascii"))
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = sock.recv(1024)
+            if not chunk:
+                raise RuntimeError("CDP WebSocket handshake closed")
+            resp += chunk
+        if b" 101 " not in resp.split(b"\r\n", 1)[0]:
+            raise RuntimeError("CDP WebSocket upgrade failed")
+        self.sock = sock
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.sock:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+
+    def _send(self, text: str) -> None:
+        assert self.sock is not None
+        payload = text.encode("utf-8")
+        mask_key = os.urandom(4)
+        header = bytearray([0x81])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + mask_key + masked)
+
+    def _recv_exact(self, n: int) -> bytes:
+        assert self.sock is not None
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("CDP WebSocket closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _recv_json(self) -> dict:
+        assert self.sock is not None
+        while True:
+            b1, b2 = self._recv_exact(2)
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                (length,) = struct.unpack("!H", self._recv_exact(2))
+            elif length == 127:
+                (length,) = struct.unpack("!Q", self._recv_exact(8))
+            mask_key = self._recv_exact(4) if masked else b""
+            data = self._recv_exact(length)
+            if masked:
+                data = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
+            if opcode == 0x8:
+                raise EOFError("CDP server closed socket")
+            if opcode == 0x9:
+                self.sock.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
+                continue
+            if opcode == 0x1:
+                return json.loads(data.decode("utf-8", errors="replace"))
+
+    def call(self, method: str, params: dict | None = None) -> dict:
+        self._id += 1
+        cid = self._id
+        self._send(json.dumps({"id": cid, "method": method, "params": params or {}}))
+        while True:
+            msg = self._recv_json()
+            if msg.get("id") == cid:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP {method} error: {msg['error']}")
+                return msg.get("result") or {}
+
+
+KIOSK_HIDE_SIDEBAR_JS = r"""
+(() => {
+  const ha = document.querySelector('home-assistant');
+  const main = ha && ha.shadowRoot && ha.shadowRoot.querySelector('home-assistant-main');
+  if (main) {
+    main.removeAttribute('expanded');
+    if (main.shadowRoot) {
+      const drawer = main.shadowRoot.querySelector('ha-drawer');
+      if (drawer) {
+        drawer.style.setProperty('--mdc-drawer-width', '0px');
+      }
+      const sb = main.shadowRoot.querySelector('ha-sidebar');
+      if (sb) sb.style.display = 'none';
+    }
+  }
+  return true;
+})()
+"""
+
+SHADOW_DOM_AUDIT_JS = r"""
+(() => {
+  const issues = [];
+  const sectionsOut = [];
+  const errorCards = [];
+
+  function walkShadow(root, cb) {
+    if (!root) return;
+    const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (const el of nodes) {
+      cb(el);
+      if (el.shadowRoot) walkShadow(el.shadowRoot, cb);
+    }
+  }
+
+  const ha = document.querySelector('home-assistant');
+  if (!ha || !ha.shadowRoot) {
+    return { rendered: false, reason: 'home-assistant root element not mounted (check ha_access_token)' };
+  }
+
+  let viewFound = false;
+  let cardCount = 0;
+  let maxCardBottom = 0;
+  let maxCardRight = 0;
+
+  walkShadow(ha.shadowRoot, (el) => {
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'hui-sections-view' || tag === 'hui-masonry-view' || tag === 'hui-panel-view' || tag === 'hui-view') {
+      viewFound = true;
+    }
+    if (tag === 'hui-error-card') {
+      const txt = (el.shadowRoot ? el.shadowRoot.textContent : el.textContent) || 'Error card';
+      errorCards.push(txt.trim().replace(/\s+/g, ' ').slice(0, 200));
+    }
+    if (tag === 'hui-grid-section' || tag === 'hui-section') {
+      const r = el.getBoundingClientRect();
+      sectionsOut.push({
+        index: sectionsOut.length + 1,
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+      });
+    }
+    if (tag.startsWith('hui-') && tag.endsWith('-card') && tag !== 'hui-error-card') {
+      cardCount += 1;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        if (r.bottom > maxCardBottom) maxCardBottom = Math.round(r.bottom);
+        if (r.right > maxCardRight) maxCardRight = Math.round(r.right);
+      }
+      if (r.width > 0 && el.scrollWidth > el.clientWidth + 8) {
+        issues.push(`Card <${tag}> overflows horizontally (${el.scrollWidth}px > ${el.clientWidth}px).`);
+      }
+      if (r.width > 0 && r.height < 12) {
+        issues.push(`Card <${tag}> collapsed to ${Math.round(r.height)}px height.`);
+      }
+    }
+  });
+
+  const vpW = window.innerWidth;
+  const vpH = window.innerHeight;
+  const verticalOverflowPx = Math.max(0, maxCardBottom - vpH);
+  const horizontalOverflowPx = Math.max(0, maxCardRight - vpW);
+  const fitsSingleScreen = verticalOverflowPx <= 8 && horizontalOverflowPx <= 8;
+
+  if (horizontalOverflowPx > 8) {
+    issues.push(`Dashboard overflows viewport width by ${horizontalOverflowPx}px (${maxCardRight}px > ${vpW}px). Reduce max_columns or wide card grid_options.`);
+  }
+
+  // Check column height balance on multi-column views
+  if (sectionsOut.length >= 2) {
+    const sameRow = sectionsOut.filter((s) => Math.abs(s.y - sectionsOut[0].y) < 40);
+    if (sameRow.length >= 2) {
+      const heights = sameRow.map((s) => s.height).filter((h) => h > 0);
+      const maxH = Math.max(...heights);
+      const minH = Math.min(...heights);
+      if (maxH > 350 && maxH >= minH * 2.4) {
+        issues.push(
+          `Unbalanced side-by-side section heights (tallest=${maxH}px vs shortest=${minH}px). Redistribute cards across sections.`
+        );
+      }
+    }
+  }
+
+  for (const err of errorCards) {
+    issues.push(`ERROR CARD ON SCREEN: ${err}`);
+  }
+
+  return {
+    rendered: viewFound,
+    viewport: { width: vpW, height: vpH },
+    cardCount,
+    sectionCount: sectionsOut.length,
+    contentBounds: { maxRightPx: maxCardRight, maxBottomPx: maxCardBottom },
+    fitsSingleScreen,
+    verticalOverflowPx,
+    horizontalOverflowPx,
+    sections: sectionsOut,
+    errorCards,
+    layoutIssues: issues,
+  };
+})()
+"""
+
+
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def read_ha_token() -> str:
+    env_tok = os.environ.get("HA_LONG_LIVED_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    tok_file = pathlib.Path(os.environ.get("HA_TOKEN_FILE", "/root/.config/opencode/.ha_access_token"))
+    if tok_file.is_file():
+        return tok_file.read_text(encoding="utf-8", errors="replace").strip()
+    return ""
+
+
+def normalize_dashboard_target(raw_target: str) -> tuple[str, str]:
+    cleaned = raw_target.strip().lstrip("/")
+    if not cleaned or cleaned in ("default", "overview", "lovelace"):
+        return "lovelace/0", "default"
+    safe_slug = cleaned.replace("/", "_")
+    if "/" not in cleaned:
+        return f"{cleaned}/0", safe_slug
+    return cleaned, safe_slug
+
+
+def print_usage() -> None:
+    print(
+        """Usage: ha-api screenshot [dashboard-url-path|default] [options]
+
+Viewport & Device Options (AI-Configurable):
+  --size <WxH>                  Exact CSS viewport in pixels (e.g. --size 1280x800, --size 1180x820)
+  --width <px> --height <px>    Explicit width and height in CSS pixels
+  --device <preset>             Named tablet/phone/wall-panel preset (e.g. ipad-air, ipad-pro-13,
+                                fire-hd-10, galaxy-tab-a9-plus, nspanel-pro, nest-hub, echo-show-15,
+                                iphone, iphone-pro-max, pixel, 1080p, ultrawide)
+  --orientation <mode>          Force `landscape` or `portrait` (auto-swaps width & height)
+  --scale <float>               Device pixel ratio / scale factor (e.g. 1, 1.5, 2, 3)
+  --kiosk                       Hide Home Assistant sidebar (simulates wall-mounted tablet Kiosk mode)
+  --dark | --light              Emulate dark mode or light mode
+  --both | --desktop | --mobile Default presets when no --size/--device is passed
+  --list-devices                List all built-in device viewport presets"""
+    )
+
+
+def main() -> int:
+    raw_args = sys.argv[1:]
+    mode = "both"
+    raw_target = "default"
+    device_name = ""
+    custom_size = ""
+    custom_w: int | None = None
+    custom_h: int | None = None
+    custom_scale: float | None = None
+    orientation = ""
+    kiosk = False
+    color_scheme = ""
+
+    i = 0
+    while i < len(raw_args):
+        a = raw_args[i].strip()
+        if not a:
+            i += 1
+            continue
+        if a in ("--help", "-h", "help"):
+            print_usage()
+            return 0
+        if a == "--list-devices":
+            print("Available device presets (`--device <name>`):")
+            for k, (w, h, sc, mob, desc) in DEVICE_PRESETS.items():
+                kind = "touch" if mob else "desktop"
+                print(f"  {k:<20} {w}x{h} @{sc}x ({kind}) — {desc}")
+            return 0
+        if a in ("--mobile", "-m"):
+            mode = "mobile"
+        elif a in ("--desktop", "-d"):
+            mode = "desktop"
+        elif a in ("--both", "-b"):
+            mode = "both"
+        elif a == "--kiosk":
+            kiosk = True
+        elif a == "--dark":
+            color_scheme = "dark"
+        elif a == "--light":
+            color_scheme = "light"
+        elif a in ("--size", "--viewport", "-s") and i + 1 < len(raw_args):
+            custom_size = raw_args[i + 1]
+            i += 1
+        elif a.startswith("--size="):
+            custom_size = a.split("=", 1)[1]
+        elif a.startswith("--viewport="):
+            custom_size = a.split("=", 1)[1]
+        elif a == "--device" and i + 1 < len(raw_args):
+            device_name = raw_args[i + 1]
+            i += 1
+        elif a.startswith("--device="):
+            device_name = a.split("=", 1)[1]
+        elif a == "--width" and i + 1 < len(raw_args):
+            custom_w = int(raw_args[i + 1])
+            i += 1
+        elif a == "--height" and i + 1 < len(raw_args):
+            custom_h = int(raw_args[i + 1])
+            i += 1
+        elif a == "--scale" and i + 1 < len(raw_args):
+            custom_scale = float(raw_args[i + 1])
+            i += 1
+        elif a in ("--orientation", "-o") and i + 1 < len(raw_args):
+            orientation = raw_args[i + 1].strip().lower()
+            i += 1
+        elif a.startswith("--orientation="):
+            orientation = a.split("=", 1)[1].strip().lower()
+        elif a in ("landscape", "portrait"):
+            orientation = a
+        elif re.match(r"^\d{2,5}[xX×]\d{2,5}$", a):
+            custom_size = a
+        elif not a.startswith("-"):
+            raw_target = a
+        i += 1
+
+    try:
+        viewports = resolve_viewports(
+            mode, device_name, custom_size, custom_w, custom_h, custom_scale, orientation
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    ha_token = read_ha_token()
+    if not ha_token:
+        print(
+            "Error: `ha_access_token` is not configured yet for live headless dashboard screenshots.\n"
+            "To enable autonomous dashboard screenshots:\n"
+            "  1. In Home Assistant, click your Profile (bottom-left) -> Security -> Long-Lived Access Tokens -> Create Token.\n"
+            "  2. Paste that token into `ha_access_token` in the OpenCode App Configuration tab and restart the app.\n"
+            "  (Tip: You can ALSO click the 📷 button in the OpenCode terminal toolbar or press Ctrl+V right now to upload/paste any screenshot directly!)",
+            file=sys.stderr,
+        )
+        return 1
+
+    chromium_bin = (
+        shutil.which("chromium")
+        or shutil.which("chromium-browser")
+        or shutil.which("google-chrome")
+    )
+    if not chromium_bin:
+        print("Error: headless chromium binary not found in container.", file=sys.stderr)
+        return 1
+
+    ha_base_url = os.environ.get("HA_INTERNAL_UI_URL", "http://homeassistant:8123").rstrip("/")
+    url_route, safe_slug = normalize_dashboard_target(raw_target)
+    out_dir = pathlib.Path(os.environ.get("HA_SCREENSHOT_DIR", "/tmp/ha-screenshots"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cdp_port = find_free_port()
+    proc = subprocess.Popen(
+        [
+            chromium_bin,
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--disable-software-rasterizer",
+            "--hide-scrollbars",
+            f"--remote-debugging-port={cdp_port}",
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    try:
+        ws_url = ""
+        for _ in range(40):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json", timeout=1) as resp:
+                    targets = json.loads(resp.read().decode("utf-8"))
+                    for t in targets:
+                        if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                            ws_url = t["webSocketDebuggerUrl"]
+                            break
+                    if ws_url:
+                        break
+            except Exception:
+                time.sleep(0.25)
+
+        if not ws_url:
+            print("Error: Timed out waiting for headless Chromium DevTools socket.", file=sys.stderr)
+            return 1
+
+        results = {}
+        with CDPClient(ws_url) as cdp:
+            cdp.call("Page.enable")
+            cdp.call("Runtime.enable")
+
+            if color_scheme in ("dark", "light"):
+                cdp.call(
+                    "Emulation.setEmulatedMedia",
+                    {"features": [{"name": "prefers-color-scheme", "value": color_scheme}]},
+                )
+
+            cdp.call("Page.navigate", {"url": f"{ha_base_url}/lovelace/0"})
+            time.sleep(1.5)
+            inject_expr = (
+                f"localStorage.setItem('hassTokens', JSON.stringify({{"
+                f"hassUrl: {json.dumps(ha_base_url)}, "
+                f"clientId: {json.dumps(ha_base_url + '/')}, "
+                f"access_token: {json.dumps(ha_token)}, "
+                f"refresh_token: '', "
+                f"token_type: 'Bearer', "
+                f"expires_in: 315360000, "
+                f"expires: Date.now() + 315360000000"
+                f"}})); 'OK';"
+            )
+            cdp.call("Runtime.evaluate", {"expression": inject_expr})
+
+            for vp_name, width, height, is_mobile, scale in viewports:
+                cdp.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    {
+                        "width": width,
+                        "height": height,
+                        "deviceScaleFactor": scale,
+                        "mobile": is_mobile,
+                    },
+                )
+                nav_url = f"{ha_base_url}/{url_route}"
+                if kiosk:
+                    nav_url += ("&kiosk" if "?" in nav_url else "?kiosk")
+                cdp.call("Page.navigate", {"url": nav_url})
+
+                audit = {}
+                for _ in range(16):
+                    time.sleep(0.5)
+                    if kiosk:
+                        cdp.call("Runtime.evaluate", {"expression": KIOSK_HIDE_SIDEBAR_JS})
+                    ev = cdp.call(
+                        "Runtime.evaluate",
+                        {"expression": SHADOW_DOM_AUDIT_JS, "returnByValue": True},
+                    )
+                    audit = (ev.get("result") or {}).get("value") or {}
+                    if audit.get("rendered") and audit.get("cardCount", 0) > 0:
+                        break
+                time.sleep(1.2)
+                if kiosk:
+                    cdp.call("Runtime.evaluate", {"expression": KIOSK_HIDE_SIDEBAR_JS})
+                ev = cdp.call(
+                    "Runtime.evaluate",
+                    {"expression": SHADOW_DOM_AUDIT_JS, "returnByValue": True},
+                )
+                audit = (ev.get("result") or {}).get("value") or audit
+
+                shot = cdp.call(
+                    "Page.captureScreenshot",
+                    {"format": "png", "captureBeyondViewport": True},
+                )
+                png_path = out_dir / f"{safe_slug}_{vp_name}.png"
+                png_path.write_bytes(base64.b64decode(shot["data"]))
+                results[vp_name] = {
+                    "screenshot": str(png_path),
+                    "kiosk": kiosk,
+                    "colorScheme": color_scheme or "default",
+                    "audit": audit,
+                }
+
+        report_path = out_dir / f"{safe_slug}_layout_report.json"
+        report_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+        print(json.dumps({"dashboard": url_route, "results": results, "report": str(report_path)}, indent=2))
+        return 0
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

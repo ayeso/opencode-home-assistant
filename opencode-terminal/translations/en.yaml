@@ -1,0 +1,55 @@
+configuration:
+  llm_backend:
+    name: LLM Server Backend (Auto / Strata / llama.cpp / Both)
+    description: Choose `auto` (fingerprints Strata vs `llama-server` automatically, including `llama.cpp` `/props` context detection), `strata` (optimized for Strata + Qwen3.8-Flash-Next), `llamacpp` (optimized for `llama-server`), or `both` (connects primary + secondary servers simultaneously so you can switch models live with `/models` inside OpenCode).
+  llm_base_url:
+    name: Primary LLM Base URL
+    description: OpenAI-compatible URL of your primary Strata or `llama-server` instance on your main machine (e.g. `http://192.168.1.100:8080/v1`).
+  llm_model:
+    name: Primary Model ID (Optional — Auto-Detected)
+    description: Leave blank (`""`) to automatically discover all loaded models from `/v1/models` on your server.
+  llm_api_key:
+    name: Primary LLM API Key (Required for Strata LAN, Optional for llama.cpp)
+    description: Paste the API key from `strata connect opencode` when using Strata on LAN (`0.0.0.0`), or leave blank if running unauthenticated `llama-server`.
+  llm_reasoning:
+    name: Reasoning / Thinking Mode
+    description: "`auto` enables OpenCode `reasoning: true` automatically for thinking models (`qwen3*`, `r1`, `qwq`, `glm-4.5`, `gpt-oss`) and disables it for standard non-thinking models; or force `enabled` / `disabled`."
+  llm_vision:
+    name: Enable Image / Vision Attachments (`mmproj`)
+    description: Enables OpenCode multimodal image attachments (`📷` upload, `Ctrl+V` screenshot paste, and `ha-api screenshot` PNGs). Note — ensure your Strata or `llama-server` has its `mmproj` vision projector loaded (turn `false` if running a text-only model without `mmproj`).
+  llm_context_window:
+    name: Max Context Window (Tokens)
+    description: Default max context window (`131072` for Strata Qwen3.8-Flash-Next). When connected to `llama-server`, `/props` is also queried to automatically clamp to `llama-server`'s actual `-c` (`n_ctx`) if smaller!
+  llm_max_output_tokens:
+    name: Max Output Tokens
+    description: Maximum completion tokens per turn (default `8192`).
+  secondary_llm_base_url:
+    name: Secondary LLM Base URL (Optional — For Running Both Strata & llama.cpp)
+    description: Optional second server URL (e.g. `http://192.168.1.100:8081/v1`) to register a second backend alongside the primary server so all models from both Strata and `llama.cpp` appear in OpenCode's `/models` picker!
+  secondary_llm_api_key:
+    name: Secondary LLM API Key (Optional)
+    description: Optional bearer API key for the secondary LLM server.
+  ha_access_token:
+    name: Home Assistant Long-Lived Access Token (Optional — For Live Dashboard Screenshots)
+    description: Create a token in Home Assistant (**Profile → Security → Long-Lived Access Tokens**) so `ha-api screenshot` and `/inspect-dashboard` can render live Desktop & Mobile screenshots + Shadow DOM layout audits of your dashboards!
+  auto_launch_opencode:
+    name: Auto-launch OpenCode CLI
+    description: Automatically start the `opencode` TUI when opening the Home Assistant web terminal.
+  opencode_auto_update:
+    name: Auto-update OpenCode CLI on startup
+    description: Check for and install the latest version of OpenCode CLI when the add-on starts.
+  use_tmux:
+    name: Persistent Terminal Session (tmux)
+    description: Wrap the terminal session in tmux so your OpenCode conversation continues even if you close or refresh the browser tab.
+  working_directory:
+    name: Working Directory
+    description: Default directory where the terminal and OpenCode CLI start (usually `/homeassistant`).
+  permission_mode:
+    name: Permission Mode
+    description: Autonomous execution level (`auto` allows automatic dashboard/automation edits & HA reloads while keeping YAML backups and secret guards; `accept-edits` asks before shell commands; `ask` prompts before edits and commands). Press `Tab` inside OpenCode to switch between Build, Plan, and HA Architect modes.
+  enable_safety_hooks:
+    name: Enable Home Assistant Safety Plugin & Auto-Linter
+    description: Enable OpenCode safety hooks that protect `secrets.yaml` and core `.storage` registries, back up modified YAML files, and run semantic + fuzzy entity linting after edits.
+  auto_backup_before_edit:
+    name: Auto-backup YAML Files Before Edit
+    description: Automatically save timestamped backups of modified files in `/data/backups` before OpenCode edits them.

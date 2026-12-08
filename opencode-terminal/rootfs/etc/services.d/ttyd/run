@@ -1,0 +1,59 @@
+#!/usr/bin/with-contenv bashio
+# ==============================================================================
+# Home Assistant Add-on: OpenCode Terminal (Strata & llama.cpp)
+# Runs ttyd on localhost:7682 fronted by ingress-proxy.js on Ingress port 7681
+# (enabling mobile/desktop screenshot upload & clipboard image paste into OpenCode)
+# ==============================================================================
+
+bashio::log.info "Starting OpenCode Web Terminal + Image Upload Proxy on port 7681..."
+
+# Source environment variables
+if [ -f /etc/profile.d/opencode-ha.sh ]; then
+    # shellcheck disable=SC1091
+    source /etc/profile.d/opencode-ha.sh
+fi
+
+WORK_DIR=$(bashio::config 'working_directory')
+if [ -d "/homeassistant" ] && { [ ! -d "${WORK_DIR}" ] || { [ "${WORK_DIR}" = "/config" ] && [ ! -f "/config/configuration.yaml" ]; }; }; then
+    WORK_DIR="/homeassistant"
+elif [ ! -d "${WORK_DIR}" ]; then
+    WORK_DIR="/config"
+fi
+
+mkdir -p /tmp/opencode-uploads /tmp/ha-screenshots
+
+# Register custom OpenCode sidebar icon in Home Assistant frontend
+if [ -x /usr/local/bin/register-ha-sidebar-icon ]; then
+    (/usr/local/bin/register-ha-sidebar-icon >/dev/null 2>&1 || true) &
+fi
+
+# Ensure enhanced ttyd index.html (URL link provider, mobile compose bar, image upload & OSC 52 clipboard) exists
+if [ ! -s /usr/share/ttyd/index.html ] && [ -x /usr/local/bin/prepare-ttyd-ui ]; then
+    /usr/local/bin/prepare-ttyd-ui || bashio::log.warning "Fallback to built-in ttyd UI."
+fi
+
+INDEX_ARGS=()
+if [ -s /usr/share/ttyd/index.html ]; then
+    INDEX_ARGS=(--index /usr/share/ttyd/index.html)
+fi
+
+# Start ttyd on internal loopback port 7682
+ttyd \
+    --port 7682 \
+    --interface 127.0.0.1 \
+    --writable \
+    --cwd "${WORK_DIR}" \
+    "${INDEX_ARGS[@]}" \
+    -t fontSize=14 \
+    -t fontFamily="Menlo, Monaco, Consolas, Liberation Mono, Courier New, monospace" \
+    -t scrollback=50000 \
+    -t disableResizeOverlay=true \
+    -t macOptionClickForcesSelection=true \
+    -t theme='{"background":"#0f1419","foreground":"#e6edf3","cursor":"#2dd4bf","selectionBackground":"#264f78"}' \
+    /usr/local/bin/opencode-entrypoint &
+TTYD_PID=$!
+
+trap 'kill -TERM "${TTYD_PID}" 2>/dev/null || true' TERM INT EXIT
+
+# Run Ingress HTTP/WS + Image Upload proxy on port 7681
+exec node /usr/local/bin/ingress-proxy.js

@@ -1,0 +1,62 @@
+name: OpenCode Terminal (Strata & llama.cpp)
+version: "1.0.4"
+slug: opencode_terminal
+description: "OpenCode AI CLI web terminal for Home Assistant — configurable for Strata (Qwen3.8-Flash-Next) & llama.cpp with mobile compose bar, image input, and live dashboard visual inspection."
+url: "https://github.com/local/opencode-home-assistant"
+arch:
+  - aarch64
+  - amd64
+startup: services
+boot: auto
+init: false
+ingress: true
+ingress_port: 7681
+panel_icon: mdi:console-network-outline
+panel_title: OpenCode
+homeassistant_api: true
+hassio_api: true
+hassio_role: manager
+map:
+  - homeassistant_config:rw
+  - app_config:rw
+  - share:rw
+  - ssl:ro
+  - backup:rw
+options:
+  llm_backend: "auto"
+  llm_base_url: "http://192.168.1.100:8080/v1"
+  llm_model: ""
+  llm_api_key: ""
+  llm_reasoning: "auto"
+  llm_vision: true
+  llm_context_window: 131072
+  llm_max_output_tokens: 8192
+  secondary_llm_base_url: ""
+  secondary_llm_api_key: ""
+  ha_access_token: ""
+  auto_launch_opencode: true
+  opencode_auto_update: false
+  use_tmux: true
+  working_directory: "/homeassistant"
+  permission_mode: "auto"
+  enable_safety_hooks: true
+  auto_backup_before_edit: true
+schema:
+  llm_backend: "list(auto|strata|llamacpp|both)"
+  llm_base_url: str
+  llm_model: str
+  llm_api_key: "password?"
+  llm_reasoning: "list(auto|enabled|disabled)"
+  llm_vision: bool
+  llm_context_window: int
+  llm_max_output_tokens: int
+  secondary_llm_base_url: str
+  secondary_llm_api_key: "password?"
+  ha_access_token: "password?"
+  auto_launch_opencode: bool
+  opencode_auto_update: bool
+  use_tmux: bool
+  working_directory: str
+  permission_mode: "list(auto|accept-edits|ask)"
+  enable_safety_hooks: bool
+  auto_backup_before_edit: bool

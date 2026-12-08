@@ -1,0 +1,48 @@
+{
+  "ha-session-context": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/root/.config/opencode/hooks/session_start.sh",
+        "timeout": 10
+      }
+    ]
+  },
+  "ha-prompt-router": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/root/.config/opencode/hooks/user_prompt_router.sh",
+        "timeout": 10
+      }
+    ]
+  },
+  "ha-pre-edit-safety": {
+    "PreToolUse": [
+      {
+        "matcher": "edit|write|patch|multiedit|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/root/.config/opencode/hooks/pre_edit_backup.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "ha-post-edit-validate": {
+    "PostToolUse": [
+      {
+        "matcher": "edit|write|patch|multiedit|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/root/.config/opencode/hooks/post_edit_check.sh",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
